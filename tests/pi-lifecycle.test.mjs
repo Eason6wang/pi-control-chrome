@@ -889,3 +889,106 @@ test("Pi lifecycle fencing rejects stale completions and retries the original tu
     await mock.close();
   }
 });
+
+async function releaseQueuedCleanup(mock, harness, context) {
+  // pendingCleanupSessionIds is process-wide; leave it empty for the next test.
+  mock.enqueue("cleanup", async (_message, respond) => respond(cleanupValue()));
+  await harness.tools.get("browser_cleanup").execute("release-queued-cleanup", {});
+  await harness.commands.get("chrome").handler("disconnect", context).catch(() => undefined);
+}
+
+async function listTabsReachesBridge(mock, harness) {
+  const before = mock.requests.filter(message => message.method === "list_tabs").length;
+  mock.enqueue("list_tabs", async (_message, respond) => respond({ windows: [], tabs: [], groups: [] }));
+  const result = await harness.tools.get("browser_tabs").execute("tabs", {});
+  assert.doesNotMatch(String(result.details?.error ?? ""), /transition is in progress/);
+  return mock.requests.filter(message => message.method === "list_tabs").length === before + 1;
+}
+
+test("bridgeProcessEnv runs the Bridge as Node inside an Electron host", async () => {
+  const { bridgeProcessEnv } = await import("../pi-extension/index.ts");
+  const env = { PATH: "/usr/bin" };
+  assert.deepEqual(bridgeProcessEnv(env, "37.10.3"), { PATH: "/usr/bin", ELECTRON_RUN_AS_NODE: "1" });
+  assert.equal(env.ELECTRON_RUN_AS_NODE, undefined);
+  assert.equal(bridgeProcessEnv(env, undefined), env);
+});
+
+test("Pi sessions loaded from one module keep separate browser state", async () => {
+  const mock = await createMockBridge();
+  const first = createPiHarness();
+  const second = createPiHarness();
+  piControlChrome(first.pi);
+  piControlChrome(second.pi);
+  const firstContext = createContext();
+  const secondContext = createContext();
+  try {
+    await first.emit("session_start", {}, firstContext);
+    await first.tools.get("browser_status").execute("first-status", {});
+    const firstSession = mock.requests.filter(message => message.method === "status").at(-1).params.sessionId;
+
+    // Another thread starting, then shutting down, must not reset or stop the first thread's session.
+    await second.emit("session_start", {}, secondContext);
+    await second.tools.get("browser_status").execute("second-status", {});
+    const secondSession = mock.requests.filter(message => message.method === "status").at(-1).params.sessionId;
+    assert.notEqual(secondSession, firstSession);
+    await second.emit("session_shutdown", {}, secondContext);
+
+    await first.tools.get("browser_status").execute("first-status-again", {});
+    assert.equal(mock.requests.filter(message => message.method === "status").at(-1).params.sessionId, firstSession);
+    assert.equal(await listTabsReachesBridge(mock, first), true);
+  } finally {
+    await first.commands.get("chrome").handler("disconnect", firstContext).catch(() => undefined);
+    await mock.close();
+  }
+});
+
+test("A queued inspect-first cleanup does not lock the next session's browser tools", async () => {
+  const mock = await createMockBridge();
+  const previous = createPiHarness();
+  piControlChrome(previous.pi);
+  const previousContext = createContext();
+  const next = createPiHarness();
+  const nextContext = createContext();
+  try {
+    await previous.emit("session_start", {}, previousContext);
+    await previous.tools.get("browser_status").execute("status", {});
+    mock.enqueue("cleanup", async (_message, respond) => respond({ removed: [], released: [], retained: [], failed: [{ tabId: 77, code: "BROWSER_OPERATION_UNCERTAIN", error: "unknown" }] }));
+    await assert.rejects(
+      () => previous.tools.get("browser_cleanup").execute("cleanup", {}),
+      (error) => error?.code === "BROWSER_OPERATION_UNCERTAIN" && error?.details?.inspectFirst === true,
+    );
+
+    piControlChrome(next.pi);
+    await next.emit("session_start", {}, nextContext);
+    assert.equal(nextContext.statuses.at(-1), "chrome: ready; browser cleanup pending");
+    assert.equal(await listTabsReachesBridge(mock, next), true);
+  } finally {
+    await releaseQueuedCleanup(mock, previous, previousContext).catch(() => undefined);
+    await next.commands.get("chrome").handler("disconnect", nextContext).catch(() => undefined);
+    await mock.close();
+  }
+});
+
+test("A failed session reset does not leave browser tools locked", async () => {
+  const mock = await createMockBridge();
+  const harness = createPiHarness();
+  piControlChrome(harness.pi);
+  const context = createContext();
+  try {
+    await harness.emit("session_start", {}, context);
+    await harness.tools.get("browser_status").execute("status", {});
+    const sessionId = mock.requests.filter(message => message.method === "status").at(-1).params.sessionId;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      mock.enqueue("cleanup", async (_message, respond) => respond({ removed: [], released: [], retained: [], failed: [{ tabId: 77, error: "close failed" }] }));
+    }
+    await harness.emit("session_before_switch", {}, context);
+    assert.equal(context.statuses.at(-1), "chrome: session released; browser cleanup pending");
+
+    // The switch was cancelled or the old session lives on: it keeps its id and can still use the browser.
+    assert.equal(await listTabsReachesBridge(mock, harness), true);
+    assert.equal(mock.requests.filter(message => message.method === "list_tabs").at(-1).params.sessionId, sessionId);
+  } finally {
+    await releaseQueuedCleanup(mock, harness, context).catch(() => undefined);
+    await mock.close();
+  }
+});

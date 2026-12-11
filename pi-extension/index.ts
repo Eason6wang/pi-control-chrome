@@ -14,6 +14,15 @@ const BRIDGE_HOST = "127.0.0.1";
 const configuredBridgePort = Number.parseInt(process.env.PI_CONTROL_CHROME_BRIDGE_PORT ?? "", 10);
 const BRIDGE_PORT = Number.isInteger(configuredBridgePort) && configuredBridgePort > 0 && configuredBridgePort < 65_536 ? configuredBridgePort : 17318;
 const BRIDGE_ORIGIN = `http://${BRIDGE_HOST}:${BRIDGE_PORT}`;
+
+/**
+ * Inside an Electron host such as pi-gui, process.execPath is the app itself: spawning it with the Bridge script
+ * launched a second copy of the app, which quit on the single-instance lock, so the Bridge never started and every
+ * browser call timed out. ELECTRON_RUN_AS_NODE makes the same binary run the script as plain Node.
+ */
+export function bridgeProcessEnv(env: NodeJS.ProcessEnv = process.env, electron = process.versions.electron): NodeJS.ProcessEnv {
+  return electron ? { ...env, ELECTRON_RUN_AS_NODE: "1" } : env;
+}
 const BRIDGE_WS = `ws://${BRIDGE_HOST}:${BRIDGE_PORT}/ws`;
 const LAZY_TOOLS = process.env.PI_CONTROL_CHROME_LAZY_TOOLS !== "false";
 const BRIDGE_WAIT_DELAY_MS = 100;
@@ -325,6 +334,7 @@ export class BridgeClient {
     ], {
       stdio: "ignore",
       windowsHide: true,
+      env: bridgeProcessEnv(),
     });
     child.once("error", () => {});
     child.unref();
@@ -2147,6 +2157,15 @@ function piControlChromeSession(pi: ExtensionAPI): void {
     if (expectedSessionId !== undefined && expectedSessionId !== previousSessionId) return;
     const resetGeneration = ++lifecycleGeneration;
     sessionTransitionInFlight = true;
+    try {
+      await finishSessionReset(ctx, status, previousSessionId, resetGeneration);
+    } finally {
+      // A failed reset keeps the old session id and leaves its cleanup intent queued for retry; it must not leave
+      // browser tools locked behind the flag. A newer transition owns the flag when the generation moved on.
+      if (lifecycleGeneration === resetGeneration) sessionTransitionInFlight = false;
+    }
+  };
+  const finishSessionReset = async (ctx: ExtensionContext, status: string, previousSessionId: string, resetGeneration: number) => {
     abortActiveBrowserWaits();
     const needsCleanup = bridgeUsed || turnCleanupArmed || browserActivation.cleanupRequired || sessionTargetLeases.size > 0;
     let cleanupSucceeded = !needsCleanup;
@@ -2348,18 +2367,13 @@ function piControlChromeSession(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (_event, ctx) => {
     abortActiveBrowserWaits();
-    if (pendingCleanupSessionIds.size > 0 || sessionTransitionInFlight) {
+    // Cleanup left by earlier sessions (this thread's previous runtime, or another thread in the same process) is
+    // retried once here, but never blocks the new session: it has its own session id, so it cannot touch their tabs,
+    // and the failed intents stay queued for /chrome connect, browser_cleanup and the next session change. Blocking
+    // here locked every browser tool until the app restarted whenever an intent could not be retried automatically.
+    if (pendingCleanupSessionIds.size > 0) {
       sessionTransitionInFlight = true;
       await retryPendingCleanups();
-      if (pendingCleanupSessionIds.size > 0) {
-        bridgeUsed = true;
-        browserTargetUsed = true;
-        turnCleanupArmed = true;
-        browserActivation.reset();
-        setBrowserTools(browserActivation.active);
-        updateStatus(ctx, "chrome: ready; browser cleanup pending");
-        return;
-      }
     }
     lifecycleGeneration += 1;
     sessionTransitionInFlight = false;
@@ -2378,7 +2392,7 @@ function piControlChromeSession(pi: ExtensionAPI): void {
     browserActivation.reset();
     paused = false;
     setBrowserTools(browserActivation.active);
-    updateStatus(ctx, "chrome: ready");
+    updateStatus(ctx, pendingCleanupSessionIds.size > 0 ? "chrome: ready; browser cleanup pending" : "chrome: ready");
   });
 
   const runAutomaticTurnCleanup = async (
