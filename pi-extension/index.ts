@@ -15,28 +15,12 @@ const configuredBridgePort = Number.parseInt(process.env.PI_CONTROL_CHROME_BRIDG
 const BRIDGE_PORT = Number.isInteger(configuredBridgePort) && configuredBridgePort > 0 && configuredBridgePort < 65_536 ? configuredBridgePort : 17318;
 const BRIDGE_ORIGIN = `http://${BRIDGE_HOST}:${BRIDGE_PORT}`;
 const BRIDGE_WS = `ws://${BRIDGE_HOST}:${BRIDGE_PORT}/ws`;
-let sessionId = randomUUID();
-let turnNumber = 0;
 const LAZY_TOOLS = process.env.PI_CONTROL_CHROME_LAZY_TOOLS !== "false";
-const browserActivation = createBrowserActivation({ lazyTools: LAZY_TOOLS });
-let browserToolsActive = browserActivation.active;
-let bridgeUsed = false;
-let browserTargetUsed = false;
-let turnCleanupArmed = false;
-let lifecycleGeneration = 0;
-let sessionTransitionInFlight = false;
-let sessionStartBlocked = false;
-let browserRunId: string | undefined;
-let browserRunSequence = 0;
-let agentRunCleanupDone = false;
-const activeWaitControllers = new Set<AbortController>();
 const BRIDGE_WAIT_DELAY_MS = 100;
 const BRIDGE_WAIT_ATTEMPTS = 30;
 const DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS = 120_000;
 const MAX_WAIT_TIMEOUT_MS = 30 * 60 * 1000;
 const WAIT_REQUEST_GRACE_MS = 20_000;
-let paused = false;
-
 type BrowserTarget = {
   browser: string;
   browserId: string;
@@ -70,10 +54,6 @@ type TargetStability = {
   previousConnectionGeneration?: number;
   issue?: string;
 };
-let acknowledgedTarget: BrowserTarget | undefined;
-const observedBrowserIds = new Set<string>();
-let targetSelectionRequired = false;
-
 function readBrowserTarget(value: unknown): BrowserTarget | undefined {
   if (!value || typeof value !== "object") return undefined;
   const record = value as Record<string, unknown>;
@@ -92,39 +72,6 @@ function optionalBrowserId(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const browserId = value.trim();
   return browserId.length === 0 ? undefined : browserId;
-}
-
-function observeBrowserTarget(value: unknown, acknowledgeBrowserId?: string): TargetStability {
-  const target = readBrowserTarget(value);
-  if (!target) return { stable: false, changed: false, acknowledged: false, requiresAcknowledgement: false, connectionChanged: false, competition: "unknown", observedBrowserIds: [...observedBrowserIds], issue: "status_missing_browser_target" };
-  const previous = acknowledgedTarget;
-  const changed = previous !== undefined && previous.browserId !== target.browserId;
-  const connectionChanged = previous !== undefined
-    && previous.browserId === target.browserId
-    && (previous.connectionId !== target.connectionId || previous.connectionGeneration !== target.connectionGeneration);
-  const acknowledged = previous === undefined || (!changed && !connectionChanged) || acknowledgeBrowserId === target.browserId;
-  observedBrowserIds.add(target.browserId);
-  if (acknowledged) acknowledgedTarget = target;
-  return {
-    stable: !changed && !connectionChanged,
-    changed,
-    acknowledged,
-    requiresAcknowledgement: (changed || connectionChanged) && !acknowledged,
-    connectionChanged,
-    competition: previous === undefined ? "unknown" : changed ? "changed" : connectionChanged ? "reconnected" : "stable_observed",
-    browser: target.browser,
-    browserId: target.browserId,
-    profile: target.profile,
-    connectionId: target.connectionId,
-    connectionGeneration: target.connectionGeneration,
-    observedBrowserIds: [...observedBrowserIds],
-    ...(previous === undefined ? {} : {
-      previousBrowser: previous.browser,
-      previousBrowserId: previous.browserId,
-      ...(previous.connectionId === undefined ? {} : { previousConnectionId: previous.connectionId }),
-      ...(previous.connectionGeneration === undefined ? {} : { previousConnectionGeneration: previous.connectionGeneration }),
-    }),
-  };
 }
 
 async function localJsonRequest(path: string, timeoutMs: number, origin = BRIDGE_ORIGIN): Promise<{ statusCode: number; value: any }> {
@@ -551,8 +498,6 @@ export class BridgeClient {
   }
 }
 
-const bridge = new BridgeClient();
-
 type CleanupIntent = {
   readonly params: Record<string, unknown>;
   readonly priority: number;
@@ -562,14 +507,6 @@ type CleanupIntent = {
 const pendingCleanupSessionIds = new Map<string, CleanupIntent>();
 const cleanupFlights = new Map<string, Promise<unknown>>();
 const cleanupTargetRoutes = new Map<string, BrowserTargetRoute>();
-const sessionTargetLeases = new Set<string>();
-let resumeBlockedSession: ((ctx?: ExtensionContext) => boolean) | undefined;
-
-function abortActiveBrowserWaits(): void {
-  for (const controller of activeWaitControllers) controller.abort(new Error("Browser wait aborted by lifecycle cleanup"));
-  activeWaitControllers.clear();
-}
-
 function targetRoute(target: BrowserTarget): BrowserTargetRoute {
   return {
     browserId: target.browserId,
@@ -605,31 +542,6 @@ function isReadOnlyBridgeMethod(method: string, params: Record<string, unknown>)
   if (method === "download") return params.action === "list" || params.action === "wait";
   if (method === "console_logs" || method === "network_requests") return params.clear !== true;
   return false;
-}
-
-async function bridgeRequest(method: string, params: Record<string, unknown>, route?: BrowserTargetRoute, signal?: AbortSignal): Promise<any> {
-  const request = () => route === undefined ? bridge.request(method, params, undefined, signal) : bridge.request(method, params, route, signal);
-  try {
-    return await request();
-  } catch (error) {
-    const code = bridgeErrorCode(error);
-    const details = error && typeof error === "object" && "details" in error && error.details && typeof error.details === "object" && !Array.isArray(error.details)
-      ? error.details as Record<string, unknown>
-      : undefined;
-    if (!isReadOnlyBridgeMethod(method, params) || (code !== "BROWSER_BRIDGE_DISCONNECTED" && code !== "TARGET_CONNECTION_CHANGED") || details?.retryable === false || route?.browserId === undefined) throw error;
-    try {
-      return await bridge.request(method, params, { browserId: route.browserId }, signal);
-    } catch {
-      throw error;
-    }
-  }
-}
-
-async function releaseSessionTargetLeases(session: string, signal?: AbortSignal): Promise<void> {
-  if (sessionTargetLeases.size === 0) return;
-  const result = await bridgeRequest("target_lease", { action: "release_session", sessionId: session }, undefined, signal);
-  if (result?.ok !== true) throw new Error("Bridge did not confirm target lease release for the browser session");
-  sessionTargetLeases.clear();
 }
 
 function isTargetLocator(value: unknown): boolean {
@@ -796,39 +708,6 @@ function targetRecords(value: unknown): BrowserTarget[] {
     .filter((target): target is BrowserTarget => target !== undefined);
 }
 
-async function availableTargets(session: string): Promise<BrowserTarget[]> {
-  return targetRecords(await bridgeRequest("list_targets", { sessionId: session }));
-}
-
-async function targetRequiredDetails(session: string): Promise<BrowserTarget[]> {
-  return (await availableTargets(session)).filter(target => (target as BrowserTarget & { state?: string }).state === undefined || (target as BrowserTarget & { state?: string }).state === "ready");
-}
-
-async function targetRecoveryResult(session: string, error: unknown): Promise<Record<string, unknown>> {
-  const code = bridgeErrorCode(error);
-  const targets = code === "TARGET_UNAVAILABLE" || code === "TARGET_CONNECTION_CHANGED" ? await availableTargets(session).catch(() => []) : [];
-  const details = error && typeof error === "object" && "details" in error && error.details && typeof error.details === "object" && !Array.isArray(error.details)
-    ? error.details as Record<string, unknown>
-    : undefined;
-  const bridgeHealth = await bridge.health().catch(() => undefined);
-  return {
-    connected: false,
-    state: code === "TARGET_CONNECTION_CHANGED" ? "target_reconnecting" : "target_unavailable",
-    targetUnavailable: true,
-    completed: false,
-    retryable: code === "TARGET_UNAVAILABLE",
-    nextAction: "browser_status",
-    recommendation: "refresh_browser_targets",
-    error: {
-      code: code ?? "TARGET_UNAVAILABLE",
-      message: error instanceof Error ? error.message : String(error),
-      ...(details === undefined ? {} : { details }),
-    },
-    targets,
-    ...(bridgeHealth === undefined ? {} : { bridgeHealth }),
-  };
-}
-
 function targetSelectionRequiredError(targets: BrowserTarget[] = [], staleBrowserId?: string): Error & { code?: string; details?: unknown } {
   const error = new Error("The previously selected browser target is unavailable; call browser_status with an explicit browserId before retrying cleanup or browser operations") as Error & { code?: string; details?: unknown };
   error.code = "TARGET_REQUIRED";
@@ -843,31 +722,6 @@ function targetSelectionRequiredError(targets: BrowserTarget[] = [], staleBrowse
   return error;
 }
 
-async function targetSelectionRequiredResult(session: string): Promise<Record<string, unknown>> {
-  const bridgeHealth = await bridge.health().catch(() => undefined);
-  return {
-    connected: false,
-    state: "target_required",
-    targetRequired: true,
-    completed: false,
-    retryable: true,
-    nextAction: "browser_status",
-    recommendation: "select_browser_target",
-    error: {
-      code: "TARGET_REQUIRED",
-      message: "The previously selected browser target is unavailable; call browser_status with an explicit browserId before retrying browser operations.",
-    },
-    targets: await targetRequiredDetails(session).catch(() => []),
-    ...(bridgeHealth === undefined ? {} : { bridgeHealth }),
-  };
-}
-
-function forgetStaleTargetBinding(session: string, browserId: string): void {
-  if (acknowledgedTarget?.browserId === browserId) acknowledgedTarget = undefined;
-  if (cleanupTargetRoutes.get(session)?.browserId === browserId) cleanupTargetRoutes.delete(session);
-  targetSelectionRequired = true;
-}
-
 function requireCleanupTargetSelection(session: string): void {
   const existing = pendingCleanupSessionIds.get(session);
   pendingCleanupSessionIds.set(session, {
@@ -876,46 +730,6 @@ function requireCleanupTargetSelection(session: string): void {
     ...(existing?.inspectFirst === true ? { inspectFirst: true } : {}),
     requiresTargetSelection: true,
   });
-}
-
-async function completeRestartResult(value: unknown, previousBrowserId?: string): Promise<Record<string, unknown>> {
-  const base = value && typeof value === "object" && !Array.isArray(value) ? { ...(value as Record<string, unknown>) } : {};
-  const initialHealth = base.bridgeHealth && typeof base.bridgeHealth === "object" && !Array.isArray(base.bridgeHealth)
-    ? base.bridgeHealth as Record<string, unknown>
-    : await bridge.health();
-  const targets = targetRecords(initialHealth);
-  const readyTargets = targets.filter(target => target.state === undefined || target.state === "ready");
-  const currentTarget = previousBrowserId === undefined
-    ? readyTargets.length === 1 ? readyTargets[0] : undefined
-    : readyTargets.find(target => target.browserId === previousBrowserId);
-  const targetRequired = previousBrowserId !== undefined || readyTargets.length !== 1;
-  const common = {
-    ...base,
-    ok: true,
-    restarted: true,
-    bridgeHealth: initialHealth,
-    targets,
-    handleRefreshRequired: true,
-    snapshotRefreshRequired: true,
-    documentIncarnationRefreshRequired: true,
-    targetRequired,
-    nextAction: "browser_status",
-    recommendation: targetRequired ? "refresh_browser_target" : "refresh_browser_status",
-    ...(previousBrowserId === undefined ? {} : { previousBrowserId }),
-    ...(currentTarget === undefined ? {} : { target: currentTarget }),
-  };
-  if (initialHealth.extensionConnected !== true) {
-    return {
-      ...common,
-      ok: false,
-      connected: false,
-      state: "bridge_only",
-      completed: false,
-      retryable: true,
-      recommendation: "retry_browser_status",
-    };
-  }
-  return { ...common, connected: true, state: targetRequired ? "target_required" : "connected" };
 }
 
 function isTargetLoss(error: unknown): boolean {
@@ -952,44 +766,7 @@ function cleanupIntentPriority(params: Record<string, unknown>): number {
   return 1;
 }
 
-function currentBrowserTurnId(): string | number {
-  return browserRunId ?? turnNumber;
-}
-
 const TURN_CLEANUP_CAPABILITIES = ["turnCleanup", "turnScopedMarks", "retainedCleanup", "debuggerLeaseRecovery", "tabIncarnationFence"] as const;
-
-async function refreshCleanupRoute(session: string, browserId?: string, requireIncarnationFence = false): Promise<BrowserTargetRoute> {
-  const route = browserId === undefined ? undefined : routeForBrowserId(browserId);
-  const status = await bridgeRequest("status", { sessionId: session, ...(browserId === undefined ? {} : { expectedBrowserId: browserId }) }, route);
-  const target = readBrowserTarget(status);
-  if (target === undefined) throw new Error("Browser status did not identify an active browser target; cleanup was not attempted");
-  if (browserId !== undefined && target.browserId !== browserId) throw new Error(`Browser target changed during cleanup; expected ${browserId} but the active target is ${target.browserId}`);
-  if (requireIncarnationFence) {
-    const capabilities = status && typeof status === "object" ? (status as Record<string, unknown>).capabilities : undefined;
-    const missing = ["tabIncarnationFence", "debuggerLeaseRecovery"].filter(name => !capabilities || typeof capabilities !== "object" || (capabilities as Record<string, unknown>)[name] !== true);
-    if (missing.length > 0) throw new Error(`The connected extension does not support stale-runtime ownership recovery (${missing.join(", ")}); reload pi-control-chrome`);
-  }
-  const currentRoute = targetRoute(target);
-  cleanupTargetRoutes.set(session, currentRoute);
-  return currentRoute;
-}
-
-async function verifyTurnCleanupSupport(session: string, expectedBrowserId?: string): Promise<BrowserTargetRoute> {
-  const storedRoute = cleanupTargetRoutes.get(session);
-  const route = expectedBrowserId === undefined ? (storedRoute === undefined ? undefined : routeForBrowserId(storedRoute.browserId)) : routeForBrowserId(expectedBrowserId);
-  const status = await bridgeRequest("status", { sessionId: session, ...(expectedBrowserId === undefined ? {} : { expectedBrowserId }) }, route);
-  const target = readBrowserTarget(status);
-  if (target === undefined) throw new Error("Browser status did not identify an active browser target; turn cleanup was not attempted");
-  if (expectedBrowserId !== undefined && target.browserId !== expectedBrowserId) {
-    throw new Error(`Browser target changed during turn cleanup; expected ${expectedBrowserId} but the active target is ${target.browserId}`);
-  }
-  const capabilities = status && typeof status === "object" ? (status as Record<string, unknown>).capabilities : undefined;
-  const missing = TURN_CLEANUP_CAPABILITIES.filter((name) => !capabilities || typeof capabilities !== "object" || (capabilities as Record<string, unknown>)[name] !== true);
-  if (missing.length > 0) throw new Error(`The connected extension does not support turn cleanup (${missing.join(", ")}); reload pi-control-chrome`);
-  const currentRoute = targetRoute(target);
-  cleanupTargetRoutes.set(session, currentRoute);
-  return currentRoute;
-}
 
 type CleanupRequestOptions = { readonly automatic?: boolean };
 
@@ -998,75 +775,6 @@ function cleanupInspectionRequiredError(session: string): Error & { code?: strin
   error.code = "BROWSER_OPERATION_UNCERTAIN";
   error.details = { actionState: "unknown", retryable: false, inspectFirst: true, inspectionRequired: true };
   return error;
-}
-
-async function requestCleanup(session: string, params: Record<string, unknown> = {}, options: CleanupRequestOptions = {}): Promise<unknown> {
-  const existingIntent = pendingCleanupSessionIds.get(session);
-  if (options.automatic === true && existingIntent?.inspectFirst === true) throw cleanupInspectionRequiredError(session);
-  if (options.automatic === true && existingIntent?.requiresTargetSelection === true) throw targetSelectionRequiredError();
-  abortActiveBrowserWaits();
-  const previous = cleanupFlights.get(session);
-  const run = (async () => {
-    if (previous !== undefined) await previous.catch(() => undefined);
-    const pendingIntent = pendingCleanupSessionIds.get(session);
-    const inheritedParams = pendingIntent?.params.recoverStale === true && params.recoverStale !== true
-      ? { ...params, recoverStale: true }
-      : params;
-    let retryParams = { ...inheritedParams };
-    let retryPriority = cleanupIntentPriority(retryParams);
-    let selectedBrowserId: string | undefined;
-    try {
-      if (options.automatic === true && pendingCleanupSessionIds.get(session)?.inspectFirst === true) throw cleanupInspectionRequiredError(session);
-      if (options.automatic === true && pendingCleanupSessionIds.get(session)?.requiresTargetSelection === true) throw targetSelectionRequiredError();
-      const expectedBrowserId = typeof inheritedParams.expectedBrowserId === "string" ? inheritedParams.expectedBrowserId : undefined;
-      let route = expectedBrowserId === undefined ? cleanupTargetRoutes.get(session) : routeForBrowserId(expectedBrowserId);
-      selectedBrowserId = expectedBrowserId ?? route?.browserId;
-      if (inheritedParams.mode === "turn") {
-        route = await verifyTurnCleanupSupport(session, selectedBrowserId);
-      } else {
-        route = await refreshCleanupRoute(session, selectedBrowserId, inheritedParams.recoverStale === true);
-      }
-      const cleanupParams = { ...inheritedParams, sessionId: session, ...(route === undefined ? {} : { expectedBrowserId: route.browserId }) };
-      retryParams = { ...cleanupParams };
-      retryPriority = cleanupIntentPriority(retryParams);
-      const value = await bridgeRequest("cleanup", cleanupParams, route);
-      const failure = cleanupFailure(value);
-      if (failure !== undefined) throw failure;
-       if (inheritedParams.mode !== "turn") await releaseSessionTargetLeases(session);
-      const currentIntent = pendingCleanupSessionIds.get(session);
-      if (currentIntent === undefined || retryPriority >= currentIntent.priority) pendingCleanupSessionIds.delete(session);
-      return value;
-    } catch (error) {
-      const targetSelectionFailure = inheritedParams.recoverStale === true && selectedBrowserId !== undefined && isTargetLoss(error);
-      let failure = error;
-      if (targetSelectionFailure) {
-        forgetStaleTargetBinding(session, selectedBrowserId!);
-        retryParams = withoutExpectedBrowserId(retryParams);
-        retryPriority = cleanupIntentPriority(retryParams);
-        failure = targetSelectionRequiredError(await targetRequiredDetails(session).catch(() => []), selectedBrowserId);
-      }
-      const previousIntent = pendingCleanupSessionIds.get(session);
-      const inspectFirst = bridgeErrorCode(failure) === "BROWSER_OPERATION_UNCERTAIN";
-      const requiresSelection = targetSelectionFailure || (targetSelectionRequired && previousIntent?.requiresTargetSelection === true);
-      if (previousIntent === undefined || retryPriority >= previousIntent.priority || inspectFirst || requiresSelection) {
-        pendingCleanupSessionIds.set(session, {
-          params: retryParams,
-          priority: retryPriority,
-          ...(inspectFirst ? { inspectFirst: true } : {}),
-          ...(requiresSelection ? { requiresTargetSelection: true } : {}),
-        });
-      }
-      throw failure;
-    } finally {
-      if (cleanupFlights.get(session) === run) cleanupFlights.delete(session);
-    }
-  })();
-  cleanupFlights.set(session, run);
-  return run;
-}
-
-async function retryPendingCleanups(): Promise<void> {
-  await Promise.allSettled([...pendingCleanupSessionIds.entries()].filter(([, intent]) => intent.inspectFirst !== true).map(([session, intent]) => requestCleanup(session, intent.params, { automatic: true })));
 }
 
 function textResult(value: unknown, details?: unknown) {
@@ -1186,6 +894,317 @@ function validateProbeInteractionRequest(params: Record<string, unknown>): void 
   if (params.settle !== undefined && (typeof params.settle !== "object" || params.settle === null || Array.isArray(params.settle))) throw new Error("probe_interaction settle must be an object");
 }
 
+function normalizeBrowserParams(params: Record<string, unknown>): Record<string, unknown> {
+  const normalized = { ...params };
+  for (const key of ["snapshotId", "incarnation", "selector", "path"]) {
+    if (typeof normalized[key] === "string" && normalized[key].trim().length === 0) delete normalized[key];
+  }
+  return normalized;
+}
+
+/**
+ * One instance per Pi session runtime: its browser session id, lifecycle flags, Bridge connection and handlers.
+ * pi-gui runs every thread of a folder in one process and loads this module once for all of them, so state kept
+ * at module level was shared by concurrent sessions: one thread's session start or shutdown reset the other
+ * threads' browser session id, aborted their requests and could leave the transition flag set for all of them.
+ * The failed-cleanup registry above stays process-wide, so the runtime created by a session switch still retries
+ * the previous session's cleanup.
+ */
+function createSessionInstance(): (pi: ExtensionAPI) => void {
+// The body is not re-indented, so `git blame -w` and `git diff -w` still follow the moved code.
+
+let sessionId = randomUUID();
+let turnNumber = 0;
+const browserActivation = createBrowserActivation({ lazyTools: LAZY_TOOLS });
+let browserToolsActive = browserActivation.active;
+let bridgeUsed = false;
+let browserTargetUsed = false;
+let turnCleanupArmed = false;
+let lifecycleGeneration = 0;
+let sessionTransitionInFlight = false;
+let sessionStartBlocked = false;
+let browserRunId: string | undefined;
+let browserRunSequence = 0;
+let agentRunCleanupDone = false;
+const activeWaitControllers = new Set<AbortController>();
+let paused = false;
+
+let acknowledgedTarget: BrowserTarget | undefined;
+const observedBrowserIds = new Set<string>();
+let targetSelectionRequired = false;
+
+function observeBrowserTarget(value: unknown, acknowledgeBrowserId?: string): TargetStability {
+  const target = readBrowserTarget(value);
+  if (!target) return { stable: false, changed: false, acknowledged: false, requiresAcknowledgement: false, connectionChanged: false, competition: "unknown", observedBrowserIds: [...observedBrowserIds], issue: "status_missing_browser_target" };
+  const previous = acknowledgedTarget;
+  const changed = previous !== undefined && previous.browserId !== target.browserId;
+  const connectionChanged = previous !== undefined
+    && previous.browserId === target.browserId
+    && (previous.connectionId !== target.connectionId || previous.connectionGeneration !== target.connectionGeneration);
+  const acknowledged = previous === undefined || (!changed && !connectionChanged) || acknowledgeBrowserId === target.browserId;
+  observedBrowserIds.add(target.browserId);
+  if (acknowledged) acknowledgedTarget = target;
+  return {
+    stable: !changed && !connectionChanged,
+    changed,
+    acknowledged,
+    requiresAcknowledgement: (changed || connectionChanged) && !acknowledged,
+    connectionChanged,
+    competition: previous === undefined ? "unknown" : changed ? "changed" : connectionChanged ? "reconnected" : "stable_observed",
+    browser: target.browser,
+    browserId: target.browserId,
+    profile: target.profile,
+    connectionId: target.connectionId,
+    connectionGeneration: target.connectionGeneration,
+    observedBrowserIds: [...observedBrowserIds],
+    ...(previous === undefined ? {} : {
+      previousBrowser: previous.browser,
+      previousBrowserId: previous.browserId,
+      ...(previous.connectionId === undefined ? {} : { previousConnectionId: previous.connectionId }),
+      ...(previous.connectionGeneration === undefined ? {} : { previousConnectionGeneration: previous.connectionGeneration }),
+    }),
+  };
+}
+
+const bridge = new BridgeClient();
+
+const sessionTargetLeases = new Set<string>();
+let resumeBlockedSession: ((ctx?: ExtensionContext) => boolean) | undefined;
+
+function abortActiveBrowserWaits(): void {
+  for (const controller of activeWaitControllers) controller.abort(new Error("Browser wait aborted by lifecycle cleanup"));
+  activeWaitControllers.clear();
+}
+
+async function bridgeRequest(method: string, params: Record<string, unknown>, route?: BrowserTargetRoute, signal?: AbortSignal): Promise<any> {
+  const request = () => route === undefined ? bridge.request(method, params, undefined, signal) : bridge.request(method, params, route, signal);
+  try {
+    return await request();
+  } catch (error) {
+    const code = bridgeErrorCode(error);
+    const details = error && typeof error === "object" && "details" in error && error.details && typeof error.details === "object" && !Array.isArray(error.details)
+      ? error.details as Record<string, unknown>
+      : undefined;
+    if (!isReadOnlyBridgeMethod(method, params) || (code !== "BROWSER_BRIDGE_DISCONNECTED" && code !== "TARGET_CONNECTION_CHANGED") || details?.retryable === false || route?.browserId === undefined) throw error;
+    try {
+      return await bridge.request(method, params, { browserId: route.browserId }, signal);
+    } catch {
+      throw error;
+    }
+  }
+}
+
+async function releaseSessionTargetLeases(session: string, signal?: AbortSignal): Promise<void> {
+  if (sessionTargetLeases.size === 0) return;
+  const result = await bridgeRequest("target_lease", { action: "release_session", sessionId: session }, undefined, signal);
+  if (result?.ok !== true) throw new Error("Bridge did not confirm target lease release for the browser session");
+  sessionTargetLeases.clear();
+}
+
+async function availableTargets(session: string): Promise<BrowserTarget[]> {
+  return targetRecords(await bridgeRequest("list_targets", { sessionId: session }));
+}
+
+async function targetRequiredDetails(session: string): Promise<BrowserTarget[]> {
+  return (await availableTargets(session)).filter(target => (target as BrowserTarget & { state?: string }).state === undefined || (target as BrowserTarget & { state?: string }).state === "ready");
+}
+
+async function targetRecoveryResult(session: string, error: unknown): Promise<Record<string, unknown>> {
+  const code = bridgeErrorCode(error);
+  const targets = code === "TARGET_UNAVAILABLE" || code === "TARGET_CONNECTION_CHANGED" ? await availableTargets(session).catch(() => []) : [];
+  const details = error && typeof error === "object" && "details" in error && error.details && typeof error.details === "object" && !Array.isArray(error.details)
+    ? error.details as Record<string, unknown>
+    : undefined;
+  const bridgeHealth = await bridge.health().catch(() => undefined);
+  return {
+    connected: false,
+    state: code === "TARGET_CONNECTION_CHANGED" ? "target_reconnecting" : "target_unavailable",
+    targetUnavailable: true,
+    completed: false,
+    retryable: code === "TARGET_UNAVAILABLE",
+    nextAction: "browser_status",
+    recommendation: "refresh_browser_targets",
+    error: {
+      code: code ?? "TARGET_UNAVAILABLE",
+      message: error instanceof Error ? error.message : String(error),
+      ...(details === undefined ? {} : { details }),
+    },
+    targets,
+    ...(bridgeHealth === undefined ? {} : { bridgeHealth }),
+  };
+}
+
+async function targetSelectionRequiredResult(session: string): Promise<Record<string, unknown>> {
+  const bridgeHealth = await bridge.health().catch(() => undefined);
+  return {
+    connected: false,
+    state: "target_required",
+    targetRequired: true,
+    completed: false,
+    retryable: true,
+    nextAction: "browser_status",
+    recommendation: "select_browser_target",
+    error: {
+      code: "TARGET_REQUIRED",
+      message: "The previously selected browser target is unavailable; call browser_status with an explicit browserId before retrying browser operations.",
+    },
+    targets: await targetRequiredDetails(session).catch(() => []),
+    ...(bridgeHealth === undefined ? {} : { bridgeHealth }),
+  };
+}
+
+function forgetStaleTargetBinding(session: string, browserId: string): void {
+  if (acknowledgedTarget?.browserId === browserId) acknowledgedTarget = undefined;
+  if (cleanupTargetRoutes.get(session)?.browserId === browserId) cleanupTargetRoutes.delete(session);
+  targetSelectionRequired = true;
+}
+
+async function completeRestartResult(value: unknown, previousBrowserId?: string): Promise<Record<string, unknown>> {
+  const base = value && typeof value === "object" && !Array.isArray(value) ? { ...(value as Record<string, unknown>) } : {};
+  const initialHealth = base.bridgeHealth && typeof base.bridgeHealth === "object" && !Array.isArray(base.bridgeHealth)
+    ? base.bridgeHealth as Record<string, unknown>
+    : await bridge.health();
+  const targets = targetRecords(initialHealth);
+  const readyTargets = targets.filter(target => target.state === undefined || target.state === "ready");
+  const currentTarget = previousBrowserId === undefined
+    ? readyTargets.length === 1 ? readyTargets[0] : undefined
+    : readyTargets.find(target => target.browserId === previousBrowserId);
+  const targetRequired = previousBrowserId !== undefined || readyTargets.length !== 1;
+  const common = {
+    ...base,
+    ok: true,
+    restarted: true,
+    bridgeHealth: initialHealth,
+    targets,
+    handleRefreshRequired: true,
+    snapshotRefreshRequired: true,
+    documentIncarnationRefreshRequired: true,
+    targetRequired,
+    nextAction: "browser_status",
+    recommendation: targetRequired ? "refresh_browser_target" : "refresh_browser_status",
+    ...(previousBrowserId === undefined ? {} : { previousBrowserId }),
+    ...(currentTarget === undefined ? {} : { target: currentTarget }),
+  };
+  if (initialHealth.extensionConnected !== true) {
+    return {
+      ...common,
+      ok: false,
+      connected: false,
+      state: "bridge_only",
+      completed: false,
+      retryable: true,
+      recommendation: "retry_browser_status",
+    };
+  }
+  return { ...common, connected: true, state: targetRequired ? "target_required" : "connected" };
+}
+
+function currentBrowserTurnId(): string | number {
+  return browserRunId ?? turnNumber;
+}
+
+async function refreshCleanupRoute(session: string, browserId?: string, requireIncarnationFence = false): Promise<BrowserTargetRoute> {
+  const route = browserId === undefined ? undefined : routeForBrowserId(browserId);
+  const status = await bridgeRequest("status", { sessionId: session, ...(browserId === undefined ? {} : { expectedBrowserId: browserId }) }, route);
+  const target = readBrowserTarget(status);
+  if (target === undefined) throw new Error("Browser status did not identify an active browser target; cleanup was not attempted");
+  if (browserId !== undefined && target.browserId !== browserId) throw new Error(`Browser target changed during cleanup; expected ${browserId} but the active target is ${target.browserId}`);
+  if (requireIncarnationFence) {
+    const capabilities = status && typeof status === "object" ? (status as Record<string, unknown>).capabilities : undefined;
+    const missing = ["tabIncarnationFence", "debuggerLeaseRecovery"].filter(name => !capabilities || typeof capabilities !== "object" || (capabilities as Record<string, unknown>)[name] !== true);
+    if (missing.length > 0) throw new Error(`The connected extension does not support stale-runtime ownership recovery (${missing.join(", ")}); reload pi-control-chrome`);
+  }
+  const currentRoute = targetRoute(target);
+  cleanupTargetRoutes.set(session, currentRoute);
+  return currentRoute;
+}
+
+async function verifyTurnCleanupSupport(session: string, expectedBrowserId?: string): Promise<BrowserTargetRoute> {
+  const storedRoute = cleanupTargetRoutes.get(session);
+  const route = expectedBrowserId === undefined ? (storedRoute === undefined ? undefined : routeForBrowserId(storedRoute.browserId)) : routeForBrowserId(expectedBrowserId);
+  const status = await bridgeRequest("status", { sessionId: session, ...(expectedBrowserId === undefined ? {} : { expectedBrowserId }) }, route);
+  const target = readBrowserTarget(status);
+  if (target === undefined) throw new Error("Browser status did not identify an active browser target; turn cleanup was not attempted");
+  if (expectedBrowserId !== undefined && target.browserId !== expectedBrowserId) {
+    throw new Error(`Browser target changed during turn cleanup; expected ${expectedBrowserId} but the active target is ${target.browserId}`);
+  }
+  const capabilities = status && typeof status === "object" ? (status as Record<string, unknown>).capabilities : undefined;
+  const missing = TURN_CLEANUP_CAPABILITIES.filter((name) => !capabilities || typeof capabilities !== "object" || (capabilities as Record<string, unknown>)[name] !== true);
+  if (missing.length > 0) throw new Error(`The connected extension does not support turn cleanup (${missing.join(", ")}); reload pi-control-chrome`);
+  const currentRoute = targetRoute(target);
+  cleanupTargetRoutes.set(session, currentRoute);
+  return currentRoute;
+}
+
+async function requestCleanup(session: string, params: Record<string, unknown> = {}, options: CleanupRequestOptions = {}): Promise<unknown> {
+  const existingIntent = pendingCleanupSessionIds.get(session);
+  if (options.automatic === true && existingIntent?.inspectFirst === true) throw cleanupInspectionRequiredError(session);
+  if (options.automatic === true && existingIntent?.requiresTargetSelection === true) throw targetSelectionRequiredError();
+  abortActiveBrowserWaits();
+  const previous = cleanupFlights.get(session);
+  const run = (async () => {
+    if (previous !== undefined) await previous.catch(() => undefined);
+    const pendingIntent = pendingCleanupSessionIds.get(session);
+    const inheritedParams = pendingIntent?.params.recoverStale === true && params.recoverStale !== true
+      ? { ...params, recoverStale: true }
+      : params;
+    let retryParams = { ...inheritedParams };
+    let retryPriority = cleanupIntentPriority(retryParams);
+    let selectedBrowserId: string | undefined;
+    try {
+      if (options.automatic === true && pendingCleanupSessionIds.get(session)?.inspectFirst === true) throw cleanupInspectionRequiredError(session);
+      if (options.automatic === true && pendingCleanupSessionIds.get(session)?.requiresTargetSelection === true) throw targetSelectionRequiredError();
+      const expectedBrowserId = typeof inheritedParams.expectedBrowserId === "string" ? inheritedParams.expectedBrowserId : undefined;
+      let route = expectedBrowserId === undefined ? cleanupTargetRoutes.get(session) : routeForBrowserId(expectedBrowserId);
+      selectedBrowserId = expectedBrowserId ?? route?.browserId;
+      if (inheritedParams.mode === "turn") {
+        route = await verifyTurnCleanupSupport(session, selectedBrowserId);
+      } else {
+        route = await refreshCleanupRoute(session, selectedBrowserId, inheritedParams.recoverStale === true);
+      }
+      const cleanupParams = { ...inheritedParams, sessionId: session, ...(route === undefined ? {} : { expectedBrowserId: route.browserId }) };
+      retryParams = { ...cleanupParams };
+      retryPriority = cleanupIntentPriority(retryParams);
+      const value = await bridgeRequest("cleanup", cleanupParams, route);
+      const failure = cleanupFailure(value);
+      if (failure !== undefined) throw failure;
+       if (inheritedParams.mode !== "turn") await releaseSessionTargetLeases(session);
+      const currentIntent = pendingCleanupSessionIds.get(session);
+      if (currentIntent === undefined || retryPriority >= currentIntent.priority) pendingCleanupSessionIds.delete(session);
+      return value;
+    } catch (error) {
+      const targetSelectionFailure = inheritedParams.recoverStale === true && selectedBrowserId !== undefined && isTargetLoss(error);
+      let failure = error;
+      if (targetSelectionFailure) {
+        forgetStaleTargetBinding(session, selectedBrowserId!);
+        retryParams = withoutExpectedBrowserId(retryParams);
+        retryPriority = cleanupIntentPriority(retryParams);
+        failure = targetSelectionRequiredError(await targetRequiredDetails(session).catch(() => []), selectedBrowserId);
+      }
+      const previousIntent = pendingCleanupSessionIds.get(session);
+      const inspectFirst = bridgeErrorCode(failure) === "BROWSER_OPERATION_UNCERTAIN";
+      const requiresSelection = targetSelectionFailure || (targetSelectionRequired && previousIntent?.requiresTargetSelection === true);
+      if (previousIntent === undefined || retryPriority >= previousIntent.priority || inspectFirst || requiresSelection) {
+        pendingCleanupSessionIds.set(session, {
+          params: retryParams,
+          priority: retryPriority,
+          ...(inspectFirst ? { inspectFirst: true } : {}),
+          ...(requiresSelection ? { requiresTargetSelection: true } : {}),
+        });
+      }
+      throw failure;
+    } finally {
+      if (cleanupFlights.get(session) === run) cleanupFlights.delete(session);
+    }
+  })();
+  cleanupFlights.set(session, run);
+  return run;
+}
+
+async function retryPendingCleanups(): Promise<void> {
+  await Promise.allSettled([...pendingCleanupSessionIds.entries()].filter(([, intent]) => intent.inspectFirst !== true).map(([session, intent]) => requestCleanup(session, intent.params, { automatic: true })));
+}
+
 async function call(method: string, params: Record<string, unknown> = {}, options: BrowserCallOptions = {}) {
   const lifecycleTracked = !["status", "doctor", "list_tabs", "selected_tab", "cleanup", "context_reset"].includes(method);
   const waitTracked = method === "wait"
@@ -1201,14 +1220,6 @@ async function call(method: string, params: Record<string, unknown> = {}, option
   } finally {
     activeWaitControllers.delete(controller);
   }
-}
-
-function normalizeBrowserParams(params: Record<string, unknown>): Record<string, unknown> {
-  const normalized = { ...params };
-  for (const key of ["snapshotId", "incarnation", "selector", "path"]) {
-    if (typeof normalized[key] === "string" && normalized[key].trim().length === 0) delete normalized[key];
-  }
-  return normalized;
 }
 
 async function callBrowserRequest(method: string, params: Record<string, unknown> = {}, options: BrowserCallOptions = {}, requestSignal?: AbortSignal) {
@@ -2123,7 +2134,7 @@ function registerBrowserTools(pi: ExtensionAPI) {
   });
 }
 
-export default function piControlChrome(pi: ExtensionAPI): void {
+function piControlChromeSession(pi: ExtensionAPI): void {
   registerBrowserTools(pi);
   const setBrowserTools = (active: boolean) => {
     applyBrowserToolMask(pi, active);
@@ -2457,4 +2468,11 @@ export default function piControlChrome(pi: ExtensionAPI): void {
     await resetSession(ctx, "chrome: session closed");
     await bridge.stop();
   });
+}
+
+return piControlChromeSession;
+}
+
+export default function piControlChrome(pi: ExtensionAPI): void {
+  createSessionInstance()(pi);
 }
