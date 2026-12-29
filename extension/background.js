@@ -8744,6 +8744,43 @@ function keyParts(key) {
   return named[value] || { key: value.length === 1 ? value : value, code: value.length === 1 ? `Key${value.toUpperCase()}` : value, keyCode: value.length === 1 ? value.toUpperCase().charCodeAt(0) : 0 };
 }
 
+/** Runs in the page: whether it draws frames now. What it says about its visibility changes with focus emulation. */
+function pageDraws() {
+  return new Promise((resolve) => {
+    requestAnimationFrame(() => resolve(true));
+    setTimeout(() => resolve(false), 300);
+  });
+}
+
+/** Runs in the page: what a wheel turn at this point does. A page that handles the wheel itself gets the event first. */
+function scrollUnseenPage(x, y, deltaX, deltaY) {
+  const turn = (doc, x, y) => {
+    const view = doc.defaultView;
+    let element = doc.elementFromPoint(x, y) ?? doc.documentElement;
+    for (let inner = element.shadowRoot?.elementFromPoint(x, y); inner && inner !== element; inner = element.shadowRoot?.elementFromPoint(x, y)) element = inner;
+    let within;
+    try { within = element.contentDocument; } catch {}
+    if (within?.documentElement) {
+      const box = element.getBoundingClientRect();
+      const done = turn(within, x - box.x - element.clientLeft, y - box.y - element.clientTop);
+      if (done.scrolled) return done;
+    }
+    if (!element.dispatchEvent(new view.WheelEvent("wheel", { bubbles: true, cancelable: true, composed: true, view, clientX: x, clientY: y, deltaX, deltaY }))) return { scrolled: "by the page" };
+    const root = doc.scrollingElement ?? doc.documentElement;
+    for (let area = element; area; area = area.assignedSlot ?? area.parentElement ?? area.getRootNode().host) {
+      const style = view.getComputedStyle(area);
+      const across = deltaX !== 0 && area.scrollWidth > area.clientWidth && (area === root || /auto|scroll|overlay/.test(style.overflowX));
+      const down = deltaY !== 0 && area.scrollHeight > area.clientHeight && (area === root || /auto|scroll|overlay/.test(style.overflowY));
+      if (!across && !down) continue;
+      const left = area.scrollLeft, top = area.scrollTop;
+      area.scrollBy({ left: across ? deltaX : 0, top: down ? deltaY : 0, behavior: "instant" });
+      if (area.scrollLeft !== left || area.scrollTop !== top) return { scrolled: true };
+    }
+    return { scrolled: false };
+  };
+  return turn(document, x, y);
+}
+
 async function coordinateAction(tabId, params, signal, expectedFence) {
   if (signal?.aborted) throw uncertainBrowserOperationError("cua");
   let dispatched = false;
@@ -8772,7 +8809,16 @@ async function coordinateAction(tabId, params, signal, expectedFence) {
         return { ok: true, action, x, y };
       }
       if (action === "move") return dispatch("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-      if (action === "scroll") return dispatch("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: Number(params.deltaX || 0), deltaY: Number(params.deltaY || 0) });
+      if (action === "scroll") {
+        const deltaX = Number(params.deltaX || 0), deltaY = Number(params.deltaY || 0);
+        dispatched = true;
+        // A wheel turn ends with the next frame. A tab nobody sees draws none: the turn never ended there, and every later call
+        // to that tab waited behind it.
+        const drawn = await sendCommand("Runtime.evaluate", { expression: `(${pageDraws})()`, awaitPromise: true, returnByValue: true });
+        if (drawn?.result?.value === true) return dispatch("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX, deltaY });
+        const moved = await sendCommand("Runtime.evaluate", { expression: `(${scrollUnseenPage})(${[x, y, deltaX, deltaY].map((value) => Number.isFinite(value) ? value : 0).join()})`, returnByValue: true });
+        return { ok: true, action, x, y, ...(moved?.result?.value ?? {}) };
+      }
       if (action === "drag") {
         const path = Array.isArray(params.path) && params.path.length ? params.path : [{ x, y }, { x: Number(params.toX), y: Number(params.toY) }];
         const first = path[0];
