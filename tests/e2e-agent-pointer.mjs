@@ -96,6 +96,12 @@ try {
   await request("interaction", { tabId: other.tab.id, operation: "click", selector: "#a" });
   const { result } = await request("evaluate", { tabId: other.tab.id, expression: `log.includes("click:a") + "/" + document.querySelectorAll("pi-agent-pointer").length` });
   assert.equal(result.result?.value ?? result.value, "true/0", "a tab in the background is clicked and left as it is");
+  // Input at a point: Chrome dropped the clicks of such a tab and never finished a wheel turn, so the call hung.
+  await request("cua", { tabId: other.tab.id, action: "scroll", x: 200, y: 200, deltaY: 100 });
+  const place = JSON.parse((await request("evaluate", { tabId: other.tab.id, expression: `log.length=0;(()=>{const r=document.getElementById("a").getBoundingClientRect();return JSON.stringify([r.x+5,r.y+5])})()` })).result.result.value);
+  await request("cua", { tabId: other.tab.id, action: "click", x: place[0], y: place[1] });
+  const clicked = await request("evaluate", { tabId: other.tab.id, expression: `log.includes("click:a")` });
+  assert.equal(clicked.result.result?.value ?? clicked.result.value, true, "a click at a point reaches a tab in the background");
   console.log("PASS: agent pointer");
 } finally {
   socket?.close();

@@ -8758,6 +8758,9 @@ async function coordinateAction(tabId, params, signal, expectedFence) {
       const action = params.action;
       const x = Number(params.x || 0);
       const y = Number(params.y || 0);
+      // Chrome drops the clicks of a tab that is not in front, and a wheel turn there never ends, unless the page counts as
+      // focused. This says so to that page alone: no tab or window comes forward.
+      await sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
       if (action === "click" || action === "double_click") {
         const count = action === "double_click" ? 2 : 1;
         await dispatch("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
@@ -9371,7 +9374,7 @@ async function handleRequest(method, params, dispatchOptions = {}) {
       const from = params.action === "drag" && Array.isArray(params.path) && params.path.length ? params.path[0] : params;
       await drawAgentPointer(tab, { show: { x: Number(from.x || 0), y: Number(from.y || 0), press: params.action !== "move" && params.action !== "scroll" } });
     }
-    const result = await coordinateAction(tab.id, params, signal, expectedFence);
+    const result = await awaitDebuggerOperation(coordinateAction(tab.id, params, signal, expectedFence), signal, method, tab.id, params.timeoutMs);
     if (params.action === "drag") {
       const to = Array.isArray(result?.path) ? result.path.at(-1) : undefined;
       if (to) void drawAgentPointer(tab, { show: { x: Number(to.x), y: Number(to.y), press: false } }, 0);
