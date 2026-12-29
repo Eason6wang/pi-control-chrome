@@ -316,7 +316,7 @@ test("Page Agent injection is idempotent, upgrades in place, and resolves bounde
 
   vm.runInContext(source, context, { filename: pageAgentPath });
   const agent = vm.runInContext("globalThis.__piControlChromePageAgent", context);
-  assert.equal(agent.version, 5);
+  assert.equal(agent.version, 6);
   const identity = agent.documentIdentity();
   assert.equal(identity.url, "https://example.test/page");
   assert.equal(identity.timeOrigin, 123);
@@ -368,7 +368,7 @@ test("Page Agent injection is idempotent, upgrades in place, and resolves bounde
   vm.runInContext(source, context, { filename: pageAgentPath });
   const upgraded = vm.runInContext("globalThis.__piControlChromePageAgent", context);
   assert.notEqual(upgraded, agent);
-  assert.equal(upgraded.version, 5);
+  assert.equal(upgraded.version, 6);
   assert.equal(upgraded.lookup("snapshot", "snapshot-19")?.value, 19);
 
   vm.runInContext(source, context, { filename: pageAgentPath });
@@ -424,7 +424,7 @@ test("Page Agent numbers refs for the life of the document, not for one snapshot
   agent.version = 4;
   vm.runInContext(source, context, { filename: pageAgentPath });
   const upgraded = vm.runInContext("globalThis.__piControlChromePageAgent", context);
-  assert.equal(upgraded.version, 5);
+  assert.equal(upgraded.version, 6);
   assert.equal(upgraded.refOf(second), "e2");
   assert.equal(upgraded.refFor(addElement()), "e4");
 });
@@ -2825,4 +2825,15 @@ test("extension keeps a failed debugger detach retryable", async () => {
   fixture.setDetachFailure(false);
   await fixture.api.detachDebugger(7, "session-test");
   assert.equal([...fixture.api.persistentDebuggers.values()].some((entry) => entry.tabId === 7), false);
+});
+
+test("the whole click is the same function for the isolated world and for accessibility nodes", () => {
+  const body = (file, indent) => {
+    const lines = readFileSync(new URL(`../extension/${file}`, import.meta.url), "utf8").split("\n");
+    const from = lines.indexOf(`${indent}function pressElement(element) {`);
+    const to = lines.indexOf(`${indent}}`, from);
+    assert.ok(from >= 0 && to > from, file);
+    return lines.slice(from, to + 1).map((line) => line.slice(indent.length)).join("\n");
+  };
+  assert.equal(body("page-agent.js", "  "), body("background.js", ""));
 });

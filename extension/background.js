@@ -5036,8 +5036,7 @@ async function pageOperation(params = {}) {
     let element;
     if (params.operation === "scroll") {
       assertExpectedActionDocument();
-      window.scrollBy(Number(params.deltaX || 0), Number(params.deltaY || 0));
-      return { ok: true, operation: params.operation };
+      return { ok: true, operation: params.operation, ...pageAgent.scroll(Number(params.deltaX || 0), Number(params.deltaY || 0)) };
     }
     if (params.target !== undefined) {
       if (params.ref !== undefined || params.selector !== undefined) throw new Error("Element target cannot be combined with ref or selector");
@@ -5049,7 +5048,7 @@ async function pageOperation(params = {}) {
     }
     if (!element) throw new Error(`Element not found: ${params.target ? targetText(params.target) : params.ref || params.selector || "unknown"}`);
     assertExpectedActionDocument();
-    if (params.operation === "click") element.click();
+    if (params.operation === "click") pageAgent.press(element);
     else if (params.operation === "double_click") dispatchDoubleClick(element);
     else if (params.operation === "focus") element.focus();
     else if (params.operation === "hover") element.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, cancelable: true, view: window }));
@@ -5121,7 +5120,7 @@ async function pageOperation(params = {}) {
   if (["click", "dblclick", "fill", "type", "press", "select", "check", "uncheck", "set_checked", "hover"].includes(action)) {
     const element = actionProjection ? await waitForElement(locator, params.timeoutMs) : strict(locator);
     assertExpectedActionDocument();
-    if (action === "click") element.click();
+    if (action === "click") pageAgent.press(element);
     else if (action === "dblclick") dispatchDoubleClick(element);
     else if (action === "hover") element.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, cancelable: true, view: window }));
     else if (action === "fill" || action === "type") {
@@ -5478,7 +5477,7 @@ function runDomCua({ action, nodeId, snapshotId, value, key, deltaX, deltaY, __d
   if (element && action !== "get_visible_dom" && !isActionable(element)) { const error = new Error(`DOM node is not actionable: ${nodeId}`); error.code = "DOM_NODE_NOT_ACTIONABLE"; throw error; }
   if (element && action === "type" && !isEditable(element)) { const error = new Error(`DOM node is not editable: ${nodeId}`); error.code = "DOM_NODE_NOT_EDITABLE"; throw error; }
   if (action !== "get_visible_dom") assertExpectedActionDocument();
-  if (action === "click") element.click();
+  if (action === "click") pageAgent.press(element);
   else if (action === "double_click") dispatchDoubleClick(element);
   else if (action === "type") {
     element.focus();
@@ -5492,7 +5491,8 @@ function runDomCua({ action, nodeId, snapshotId, value, key, deltaX, deltaY, __d
   } else if (action === "keypress") {
     element.focus(); element.dispatchEvent(new KeyboardEvent("keydown", { key: String(key), code: String(key), bubbles: true, cancelable: true })); element.dispatchEvent(new KeyboardEvent("keyup", { key: String(key), code: String(key), bubbles: true }));
   } else if (action === "scroll") {
-    if (element) element.scrollBy(Number(deltaX || 0), Number(deltaY || 0)); else window.scrollBy(Number(deltaX || 0), Number(deltaY || 0));
+    if (!element) return { ok: true, action, ...pageAgent.scroll(Number(deltaX || 0), Number(deltaY || 0)) };
+    element.scrollBy(Number(deltaX || 0), Number(deltaY || 0));
   }
   return { ok: true, action, nodeId, ...(resolution.resolvedBy === undefined ? {} : { resolvedBy: resolution.resolvedBy, rebound: resolution.rebound }) };
   } catch (error) {
@@ -5598,8 +5598,22 @@ async function drawAgentPointer(tab, command, waitMs = 150) {
   }
 }
 
+/** A page nobody sees draws nothing: its menus do not open, its dialogs never finish closing, its lists stay as they were. For an
+ * action the page is told that it has the focus, and draws; no tab or window comes forward. It lasts while the debugger stays
+ * attached. Reading alone does not do it: some pages mark what they show as read. */
+async function asIfSeen(tab, params, expectedFence) {
+  if (!params || !isSideEffectingPageOperation(params)) return;
+  try {
+    const [page] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => document.hidden });
+    if (page?.result === true) await withDebugger(tab.id, (sendCommand) => sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true }), params.sessionId, expectedFence);
+  } catch (error) {
+    log(`tab ${tab.id} stays unseen during an action`, error);
+  }
+}
+
 /** Runs an action during which the pointer follows the clicks the Agent makes through the DOM. */
-async function followedByPointer(tab, run) {
+async function followedByPointer(tab, run, params, expectedFence) {
+  await asIfSeen(tab, params, expectedFence);
   if (tab?.active !== true) return run();
   await drawAgentPointer(tab, { arm: 65_000 });
   try {
@@ -5974,6 +5988,26 @@ async function resolveAccessibilityNode(tabId, params, sessionId, expectedFence,
   return { value, before, state, reference };
 }
 
+/** Runs in the page: a whole click, as a mouse makes it. A bare `click()` opens nothing that opens on the press (many menus and
+ * search boxes), and it leaves the focus where it was, so the text that followed went into the field used before. The page agent
+ * holds the same function for the isolated world. */
+function pressElement(element) {
+  const doc = element.ownerDocument, box = element.getBoundingClientRect();
+  const at = { bubbles: true, cancelable: true, composed: true, view: doc.defaultView, button: 0, detail: 1, clientX: box.x + box.width / 2, clientY: box.y + box.height / 2 };
+  const pointer = { ...at, detail: 0, pointerId: 1, isPrimary: true, pointerType: "mouse" };
+  const mouse = element.dispatchEvent(new PointerEvent("pointerdown", { ...pointer, buttons: 1 }));
+  if (mouse && element.dispatchEvent(new MouseEvent("mousedown", { ...at, buttons: 1 }))) {
+    const takesFocus = (one) => !one.disabled && (one.tabIndex >= 0 || one.hasAttribute("tabindex") || (one.isContentEditable && !one.parentElement?.isContentEditable));
+    let holder = element;
+    while (holder && !takesFocus(holder)) holder = holder.assignedSlot ?? holder.parentElement ?? holder.getRootNode().host;
+    if (holder) holder.focus({ preventScroll: true });
+    else doc.activeElement?.blur?.();
+  }
+  element.dispatchEvent(new PointerEvent("pointerup", pointer));
+  if (mouse) element.dispatchEvent(new MouseEvent("mouseup", at));
+  element.dispatchEvent(new MouseEvent("click", at));
+}
+
 function accessibilityDomOperation(operation, value, attribute, sensitive) {
   const element = this;
   const fail = (code, message, details = {}) => ({
@@ -6027,7 +6061,7 @@ function accessibilityDomOperation(operation, value, attribute, sensitive) {
   if (!visible()) return fail("AX_NODE_NOT_ACTIONABLE", "The accessibility node is not visible or actionable");
   if (disabled()) return fail("AX_NODE_DISABLED", "The accessibility node is disabled");
   if (["fill", "type"].includes(operation) && !editable()) return fail("AX_NODE_NOT_EDITABLE", "The accessibility node is not editable");
-  if (operation === "click") element.click();
+  if (operation === "click") pressElement(element);
   else if (operation === "double_click" || operation === "dblclick") {
     for (const detail of [1, 2]) {
       element.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, view: window, detail, button: 0, buttons: 1 }));
@@ -6081,7 +6115,7 @@ async function callAccessibilityDomOperation(sendCommand, objectId, operation, v
   try {
     response = await sendCommand("Runtime.callFunctionOn", {
       objectId,
-      functionDeclaration: accessibilityDomOperation.toString(),
+      functionDeclaration: `function (...args) { ${pressElement}; return (${accessibilityDomOperation}).apply(this, args); }`,
       arguments: [
         { value: operation },
         { value: value === undefined ? null : value },
@@ -8752,6 +8786,25 @@ function pageDraws() {
   });
 }
 
+/** Runs in the page: whether anything in it scrolls within half a second. */
+function sawScrolling() {
+  return new Promise((resolve) => {
+    const done = (scrolled) => {
+      removeEventListener("scroll", on, true);
+      resolve(scrolled);
+    };
+    const on = () => done(true);
+    addEventListener("scroll", on, true);
+    setTimeout(() => done(false), 500);
+  });
+}
+
+/** A scroll that moved nothing used to look like any other. */
+function scrollResult(result, scrolled) {
+  if (scrolled !== false) return { ok: true, ...result, ...(scrolled === undefined ? {} : { scrolled }) };
+  return { ok: true, ...result, scrolled, note: "Nothing was seen to scroll. This place may be at its end, not scroll at all, be covered by a dialog, or lie in a frame of another site. Look before you go on." };
+}
+
 /** Runs in the page: what a wheel turn at this point does. A page that handles the wheel itself gets the event first. */
 function scrollUnseenPage(x, y, deltaX, deltaY) {
   const turn = (doc, x, y) => {
@@ -8815,9 +8868,13 @@ async function coordinateAction(tabId, params, signal, expectedFence) {
         // A wheel turn ends with the next frame. A tab nobody sees draws none: the turn never ended there, and every later call
         // to that tab waited behind it.
         const drawn = await sendCommand("Runtime.evaluate", { expression: `(${pageDraws})()`, awaitPromise: true, returnByValue: true });
-        if (drawn?.result?.value === true) return dispatch("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX, deltaY });
+        if (drawn?.result?.value === true) {
+          const seen = sendCommand("Runtime.evaluate", { expression: `(${sawScrolling})()`, awaitPromise: true, returnByValue: true }).catch(() => undefined);
+          await dispatch("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX, deltaY });
+          return scrollResult({ action, x, y }, (await seen)?.result?.value);
+        }
         const moved = await sendCommand("Runtime.evaluate", { expression: `(${scrollUnseenPage})(${[x, y, deltaX, deltaY].map((value) => Number.isFinite(value) ? value : 0).join()})`, returnByValue: true });
-        return { ok: true, action, x, y, ...(moved?.result?.value ?? {}) };
+        return scrollResult({ action, x, y }, moved?.result?.value?.scrolled);
       }
       if (action === "drag") {
         const path = Array.isArray(params.path) && params.path.length ? params.path : [{ x, y }, { x: Number(params.toX), y: Number(params.toY) }];
@@ -9362,21 +9419,21 @@ async function handleRequest(method, params, dispatchOptions = {}) {
     const tab = requestTab ?? await getTab(params.tabId, params, isReadOnlyTabRequest(method, params));
     const expectedFence = requestTabFence ?? authorizedTabFence(tab);
     const locate = () => executeLocatorOperation(tab.id, { ...params, pageOperation: "locator" }, signal, expectedFence);
-    const result = await (isSideEffectingPageOperation(params) ? followedByPointer(tab, locate) : locate());
+    const result = await (isSideEffectingPageOperation(params) ? followedByPointer(tab, locate, params, expectedFence) : locate());
     if (isSideEffectingPageOperation(params)) await refreshOwnedTabDocument(tab.id, expectedFence, params.sessionId);
     return { tabId: tab.id, result };
   }
   if (method === "interaction") {
     const tab = requestTab ?? await getTab(params.tabId, params, isReadOnlyTabRequest(method, params));
     const expectedFence = requestTabFence ?? authorizedTabFence(tab);
-    const result = await followedByPointer(tab, () => executePageOperation(tab.id, { ...params, pageOperation: "interaction" }, signal, expectedFence));
+    const result = await followedByPointer(tab, () => executePageOperation(tab.id, { ...params, pageOperation: "interaction" }, signal, expectedFence), params, expectedFence);
     if (isSideEffectingPageOperation(params)) await refreshOwnedTabDocument(tab.id, expectedFence, params.sessionId);
     return { tabId: tab.id, result };
   }
   if (method === "probe_interaction") {
     const tab = requestTab ?? await getTab(params.tabId, params, isReadOnlyTabRequest(method, params));
     const expectedFence = requestTabFence ?? authorizedTabFence(tab);
-    const result = await followedByPointer(tab, () => executeProbeInteraction(tab.id, params, signal, expectedFence));
+    const result = await followedByPointer(tab, () => executeProbeInteraction(tab.id, params, signal, expectedFence), params, expectedFence);
     if (isSideEffectingPageOperation(params)) await refreshOwnedTabDocument(tab.id, expectedFence, params.sessionId);
     return result;
   }
@@ -9408,7 +9465,7 @@ async function handleRequest(method, params, dispatchOptions = {}) {
         return { tabId: tab.id, tab: listed, dom: observedDom };
       });
     }
-    const result = await followedByPointer(tab, () => executeDomCuaOperation(tab.id, params, signal, expectedFence));
+    const result = await followedByPointer(tab, () => executeDomCuaOperation(tab.id, params, signal, expectedFence), params, expectedFence);
     await refreshOwnedTabDocument(tab.id, expectedFence, params.sessionId);
     return { tabId: tab.id, result };
   }

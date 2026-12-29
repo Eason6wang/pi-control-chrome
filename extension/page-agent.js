@@ -147,7 +147,7 @@
   const existing = globalThis[RUNTIME_KEY];
 
   if (existing
-    && existing.version === 5
+    && existing.version === 6
     && isMapLike(existing.observations)
     && isMapLike(existing.domObservations)
     && typeof existing.remember === "function"
@@ -287,8 +287,47 @@
     return { state: "detached", reason: "no_equivalent_target", rebound: false };
   };
 
+  // The same function as in background.js, where the reason stands; a test compares them.
+  function pressElement(element) {
+    const doc = element.ownerDocument, box = element.getBoundingClientRect();
+    const at = { bubbles: true, cancelable: true, composed: true, view: doc.defaultView, button: 0, detail: 1, clientX: box.x + box.width / 2, clientY: box.y + box.height / 2 };
+    const pointer = { ...at, detail: 0, pointerId: 1, isPrimary: true, pointerType: "mouse" };
+    const mouse = element.dispatchEvent(new PointerEvent("pointerdown", { ...pointer, buttons: 1 }));
+    if (mouse && element.dispatchEvent(new MouseEvent("mousedown", { ...at, buttons: 1 }))) {
+      const takesFocus = (one) => !one.disabled && (one.tabIndex >= 0 || one.hasAttribute("tabindex") || (one.isContentEditable && !one.parentElement?.isContentEditable));
+      let holder = element;
+      while (holder && !takesFocus(holder)) holder = holder.assignedSlot ?? holder.parentElement ?? holder.getRootNode().host;
+      if (holder) holder.focus({ preventScroll: true });
+      else doc.activeElement?.blur?.();
+    }
+    element.dispatchEvent(new PointerEvent("pointerup", pointer));
+    if (mouse) element.dispatchEvent(new MouseEvent("mouseup", at));
+    element.dispatchEvent(new MouseEvent("click", at));
+  }
+  // Many pages stand still themselves and scroll a part: then the part in the middle of the view is meant, else the largest one
+  // that nothing covers.
+  const scroll = (left, top) => {
+    const moved = (area) => {
+      const before = [area.scrollLeft, area.scrollTop];
+      area.scrollBy({ left, top, behavior: "instant" });
+      return area.scrollLeft !== before[0] || area.scrollTop !== before[1];
+    };
+    if (moved(document.scrollingElement ?? document.documentElement)) return { scrolled: true };
+    const scrolls = (area) => /auto|scroll|overlay/.test(getComputedStyle(area).overflow);
+    for (let area = document.elementFromPoint(innerWidth / 2, innerHeight / 2); area; area = area.assignedSlot ?? area.parentElement ?? area.getRootNode().host) {
+      if (scrolls(area) && moved(area)) return { scrolled: "the part in the middle of the page" };
+    }
+    const parts = [...document.querySelectorAll("*")].filter((area) => (area.scrollHeight > area.clientHeight || area.scrollWidth > area.clientWidth) && scrolls(area))
+      .map((area) => ({ area, box: area.getBoundingClientRect() })).sort((a, b) => b.box.width * b.box.height - a.box.width * a.box.height);
+    for (const { area, box } of parts) {
+      if (area.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)) && moved(area)) return { scrolled: "the largest part that scrolls" };
+    }
+    return { scrolled: false, note: "Nothing scrolled: the page may be at its end, or a dialog covers it." };
+  };
   const runtime = {
-    version: 5,
+    press: pressElement,
+    scroll,
+    version: 6,
     limit,
     ttlMs,
     observations,

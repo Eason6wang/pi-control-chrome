@@ -19,9 +19,10 @@ const site = createServer((_request, response) => {
   // Strict policies: the pointer must need neither inline style nor script of the page.
   response.setHeader("content-security-policy", "default-src 'none'; script-src 'unsafe-inline'; require-trusted-types-for 'script'");
   response.end(`<!doctype html><title>Pointer</title><h1>Pointer page</h1><p>Some text to read.</p>
-<button id="a">First</button> <button id="b">Second</button> <input id="f" aria-label="Name"> <dialog id="d"><button id="in">In dialog</button></dialog>
+<button id="a">First</button> <button id="b">Second</button> <input id="f" aria-label="Name"> <button id="m">Menu</button> <dialog id="d"><button id="in">In dialog</button></dialog>
 <script>window.log=[];for(const t of["click","mousemove","focus","blur"])addEventListener(t,e=>log.push(t+":"+(e.target.id||"page")),true);
-document.getElementById("b").onclick=()=>document.getElementById("d").showModal();</script>`);
+document.getElementById("b").onclick=()=>document.getElementById("d").showModal();
+document.getElementById("m").onmousedown=()=>requestAnimationFrame(()=>log.push("menu"));</script>`);
 });
 const port = await new Promise((resolve) => site.listen(0, "127.0.0.1", () => resolve(site.address().port)));
 const bridgePort = await new Promise((resolve) => { const probe = createServer().listen(0, "127.0.0.1", () => { const free = probe.address().port; probe.close(() => resolve(free)); }); });
@@ -70,7 +71,7 @@ try {
   // Not in the way: no focus, no click, nothing to read, nothing at its place.
   const [x, y] = await middle("a");
   assert.equal(await evaluate(`document.elementFromPoint(${x},${y}).id`), "a");
-  assert.equal(await evaluate("document.activeElement.tagName + document.body.innerText.includes('pointer agent')"), "BODYfalse");
+  assert.equal(await evaluate("document.activeElement.tagName + document.body.innerText.includes('pointer agent')"), "BUTTONfalse", "the click moves the focus, as a mouse does");
   assert.equal(await evaluate("log.filter(e=>!e.includes(':a')).join()"), "");
   const read = JSON.stringify(await request("snapshot", { ...on, pageMap: true }));
   assert.ok(!/pi-agent-pointer/i.test(read), "the Agent does not read its own pointer");
@@ -96,8 +97,19 @@ try {
   await request("interaction", { tabId: other.tab.id, operation: "click", selector: "#a" });
   const { result } = await request("evaluate", { tabId: other.tab.id, expression: `log.includes("click:a") + "/" + document.querySelectorAll("pi-agent-pointer").length` });
   assert.equal(result.result?.value ?? result.value, "true/0", "a tab in the background is clicked and left as it is");
+  // Many menus open on the press and with the next frame; a tab nobody sees drew none.
+  const menu = async (target) => {
+    await request("evaluate", { tabId: other.tab.id, expression: `log.length=0;document.getElementById("f").focus()` });
+    await request("interaction", { tabId: other.tab.id, operation: "click", ...target });
+    await sleep(300);
+    const seen = await request("evaluate", { tabId: other.tab.id, expression: `log.filter((e)=>e==="menu").length+"/"+document.activeElement.id` });
+    return seen.result.result?.value ?? seen.result.value;
+  };
+  assert.equal(await menu({ selector: "#m" }), "1/m", "a menu opens in the background and the field loses the focus");
+  assert.equal(await menu({ target: { role: "button", name: "Menu" } }), "1/m", "the same by role and name");
   // Input at a point: Chrome dropped the clicks of such a tab and never finished a wheel turn, so the call hung.
-  await request("cua", { tabId: other.tab.id, action: "scroll", x: 200, y: 200, deltaY: 100 });
+  const still = await request("cua", { tabId: other.tab.id, action: "scroll", x: 200, y: 200, deltaY: 100 });
+  assert.equal(still.result.scrolled, false, "a scroll that moves nothing says so");
   const place = JSON.parse((await request("evaluate", { tabId: other.tab.id, expression: `log.length=0;(()=>{const r=document.getElementById("a").getBoundingClientRect();return JSON.stringify([r.x+5,r.y+5])})()` })).result.result.value);
   await request("cua", { tabId: other.tab.id, action: "click", x: place[0], y: place[1] });
   const clicked = await request("evaluate", { tabId: other.tab.id, expression: `log.includes("click:a")` });
