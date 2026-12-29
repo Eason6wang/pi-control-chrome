@@ -114,6 +114,14 @@ try {
   await request("cua", { tabId: other.tab.id, action: "click", x: place[0], y: place[1] });
   const clicked = await request("evaluate", { tabId: other.tab.id, expression: `log.includes("click:a")` });
   assert.equal(clicked.result.result?.value ?? clicked.result.value, true, "a click at a point reaches a tab in the background");
+  // The first thing done to a tab nobody has looked at: a click before its first frame was lost, 6 times in 8.
+  for (let i = 0; i < 4; i += 1) {
+    const unseen = { tabId: (await request("new_tab", { url: `http://127.0.0.1:${port}/`, wait: true, active: false })).tab.id };
+    await request("cua", { ...unseen, action: "click", x: place[0], y: place[1] });
+    const got = await request("evaluate", { ...unseen, expression: `log.filter((e)=>e==="click:a").length` });
+    assert.equal(got.result.result?.value ?? got.result.value, 1, `the first click in a new background tab, ${i + 1}`);
+    await request("close_tab", unseen);
+  }
   console.log("PASS: agent pointer");
 } finally {
   socket?.close();

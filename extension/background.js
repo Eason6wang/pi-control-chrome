@@ -8793,11 +8793,12 @@ function keyParts(key) {
   return named[value] || { key: value.length === 1 ? value : value, code: value.length === 1 ? `Key${value.toUpperCase()}` : value, keyCode: value.length === 1 ? value.toUpperCase().charCodeAt(0) : 0 };
 }
 
-/** Runs in the page: whether it draws frames now. What it says about its visibility changes with focus emulation. */
+/** Runs in the page: whether it draws frames now, settled with the second one: until a page has drawn, Chrome drops its clicks. What
+ * it says about its visibility changes with focus emulation. */
 function pageDraws() {
   return new Promise((resolve) => {
-    requestAnimationFrame(() => resolve(true));
-    setTimeout(() => resolve(false), 300);
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)));
+    setTimeout(() => resolve(false), 500);
   });
 }
 
@@ -8866,6 +8867,10 @@ async function coordinateAction(tabId, params, signal, expectedFence) {
       // Chrome drops the clicks of a tab that is not in front, and a wheel turn there never ends, unless the page counts as
       // focused. This says so to that page alone: no tab or window comes forward.
       await sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
+      // A tab nobody has looked at yet starts to draw only now. A click sent before its first frame was lost, without an error.
+      const pointer = ["click", "double_click", "move", "scroll", "drag"].includes(action);
+      const drawn = pointer ? await sendCommand("Runtime.evaluate", { expression: `(${pageDraws})()`, awaitPromise: true, returnByValue: true }) : undefined;
+      if (signal?.aborted) throw uncertainBrowserOperationError("cua");
       if (action === "click" || action === "double_click") {
         const count = action === "double_click" ? 2 : 1;
         await dispatch("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
@@ -8874,7 +8879,7 @@ async function coordinateAction(tabId, params, signal, expectedFence) {
           await dispatch("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: params.button || "left", clickCount: i + 1 });
         }
         if (signal?.aborted) throw uncertainBrowserOperationError("cua");
-        return { ok: true, action, x, y };
+        return { ok: true, action, x, y, ...(drawn?.result?.value === false ? { note: "The page draws nothing now, so the click may be lost. Check what it did." } : {}) };
       }
       if (action === "move") return dispatch("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
       if (action === "scroll") {
@@ -8882,7 +8887,6 @@ async function coordinateAction(tabId, params, signal, expectedFence) {
         dispatched = true;
         // A wheel turn ends with the next frame. A tab nobody sees draws none: the turn never ended there, and every later call
         // to that tab waited behind it.
-        const drawn = await sendCommand("Runtime.evaluate", { expression: `(${pageDraws})()`, awaitPromise: true, returnByValue: true });
         if (drawn?.result?.value === true) {
           const seen = sendCommand("Runtime.evaluate", { expression: `(${sawScrolling})()`, awaitPromise: true, returnByValue: true }).catch(() => undefined);
           await dispatch("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX, deltaY });
