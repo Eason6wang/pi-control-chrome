@@ -324,8 +324,19 @@
     }
     return { scrolled: false, note: "Nothing scrolled: the page may be at its end, or a dialog covers it." };
   };
+  // Why a target that is there may not be found: a dialog hides the page behind it.
+  const dialogNote = () => {
+    const open = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open]')].filter((dialog) => {
+      const box = dialog.getBoundingClientRect();
+      return box.width > 0 && box.height > 0 && dialog.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+    }).at(-1);
+    if (!open) return "";
+    const name = String(open.getAttribute("aria-label") || open.innerText || "").replace(/\s+/g, " ").trim().slice(0, 80);
+    return `. A dialog is open: "${name}". What lies behind it cannot be reached; close it first, or work in it.`;
+  };
   const runtime = {
     press: pressElement,
+    dialogNote,
     scroll,
     version: 6,
     limit,

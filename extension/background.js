@@ -5599,25 +5599,40 @@ async function drawAgentPointer(tab, command, waitMs = 150) {
 }
 
 /** A page nobody sees draws nothing: its menus do not open, its dialogs never finish closing, its lists stay as they were. For an
- * action the page is told that it has the focus, and draws; no tab or window comes forward. It lasts while the debugger stays
- * attached. Reading alone does not do it: some pages mark what they show as read. */
-async function asIfSeen(tab, params, expectedFence) {
-  if (!params || !isSideEffectingPageOperation(params)) return;
+ * action the page is told that it has the focus, and draws; no tab or window comes forward. It lasts through the action and as long
+ * after it as the debugger stays attached. Reading alone does not do it: some pages mark what they show as read. */
+async function asIfSeen(tab, run, params, expectedFence) {
+  if (!params || !isSideEffectingPageOperation(params)) return run();
+  let lease;
   try {
     const [page] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => document.hidden });
-    if (page?.result === true) await withDebugger(tab.id, (sendCommand) => sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true }), params.sessionId, expectedFence);
+    // A tab behind another one that says it is seen was woken by an earlier action, which may end during this one.
+    if (page?.result === true || tab.active !== true) {
+      lease = await acquireDebugger(tab.id, params.sessionId, expectedFence);
+      await debuggerCommand(Number(tab.id), "Emulation.setFocusEmulationEnabled", { enabled: true }, expectedFence, lease);
+    }
   } catch (error) {
     log(`tab ${tab.id} stays unseen during an action`, error);
+  }
+  try {
+    return await run();
+  } catch (error) {
+    if (["ELEMENT_TARGET_NOT_FOUND", "AX_NODE_NOT_FOUND"].includes(error?.code)) {
+      const [note] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => globalThis.__piControlChromePageAgent?.dialogNote?.() ?? "" }).catch(() => []);
+      if (note?.result) error.message += note.result;
+    }
+    throw error;
+  } finally {
+    if (lease) await releaseDebugger(tab.id, params.sessionId, expectedFence, lease).catch((error) => log(`could not release the debugger of tab ${tab.id}`, error));
   }
 }
 
 /** Runs an action during which the pointer follows the clicks the Agent makes through the DOM. */
 async function followedByPointer(tab, run, params, expectedFence) {
-  await asIfSeen(tab, params, expectedFence);
-  if (tab?.active !== true) return run();
+  if (tab?.active !== true) return asIfSeen(tab, run, params, expectedFence);
   await drawAgentPointer(tab, { arm: 65_000 });
   try {
-    return await run();
+    return await asIfSeen(tab, run, params, expectedFence);
   } finally {
     void drawAgentPointer(tab, { disarm: true }, 0);
   }
