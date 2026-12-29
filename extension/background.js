@@ -5517,6 +5517,98 @@ async function ensurePageAgent(tabId, expectedFence) {
   await assertTabFence(tabId, fence, "page agent injection");
 }
 
+/**
+ * Draws a pointer where the Agent acts, for the user who looks on. It runs in the extension's isolated world of the page.
+ * Nothing is drawn in a hidden tab, and it goes away by itself: an open page keeps no trace. It takes no clicks, holds no text
+ * and is hidden from accessibility. Clicks the Agent makes through the DOM are not trusted events, so the pointer can follow
+ * them, also those of an evaluated script, and leaves the user's own alone.
+ */
+function agentPointer(command) {
+  if (command.arm !== undefined || command.show !== undefined) {
+    if (document.visibilityState !== "visible" || !document.documentElement) return;
+  }
+  let pointer = globalThis.__piAgentPointer;
+  if (pointer === undefined) {
+    if (command.arm === undefined && command.show === undefined) return;
+    pointer = globalThis.__piAgentPointer = { armedUntil: 0 };
+    const important = (element, styles) => { for (const [name, value] of Object.entries(styles)) element.style.setProperty(name, value, "important"); };
+    pointer.remove = () => {
+      clearTimeout(pointer.timer);
+      pointer.host?.remove();
+      pointer.host = undefined;
+    };
+    pointer.show = (x, y, press) => {
+      if (document.visibilityState !== "visible" || !Number.isFinite(x) || !Number.isFinite(y)) return;
+      const to = { x: Math.min(Math.max(x, 0), innerWidth - 4), y: Math.min(Math.max(y, 0), innerHeight - 4) };
+      const appears = !pointer.host?.isConnected;
+      if (appears) {
+        pointer.host?.remove();
+        const svgElement = (name, attributes) => {
+          const element = document.createElementNS("http://www.w3.org/2000/svg", name);
+          for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
+          return element;
+        };
+        const host = document.createElement("pi-agent-pointer");
+        host.setAttribute("aria-hidden", "true");
+        host.setAttribute("popover", "manual"); // The top layer: above dialogs of the page, whatever their z-index.
+        important(host, { all: "initial", display: "block", position: "fixed", inset: "0 auto auto 0", width: "0", height: "0", margin: "0", padding: "0", border: "0", overflow: "visible", background: "none", "pointer-events": "none", "z-index": "2147483647" });
+        const svg = svgElement("svg", { width: "60", height: "60", viewBox: "-30 -30 60 60" });
+        important(svg, { position: "absolute", left: "-30px", top: "-30px", overflow: "visible", "pointer-events": "none" });
+        pointer.ring = svgElement("circle", { r: "14", fill: "none", stroke: "#2f6bff", "stroke-width": "3", opacity: "0" });
+        svg.append(pointer.ring, svgElement("path", { d: "M0 0 L0 19 L5 14.6 L8.4 22.2 L12 20.6 L8.7 13.2 L15 12.8 Z", fill: "#2f6bff", stroke: "#fff", "stroke-width": "1.8", "stroke-linejoin": "round" }));
+        host.attachShadow({ mode: "closed" }).append(svg);
+        document.documentElement.append(host);
+        pointer.host = host;
+        pointer.arrow = svg;
+        pointer.at = { x: to.x + 40, y: to.y + 40 };
+      }
+      try { if (pointer.host.matches(":popover-open")) pointer.host.hidePopover(); pointer.host.showPopover(); } catch {}
+      important(pointer.host, { left: `${to.x}px`, top: `${to.y}px` });
+      const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+      pointer.arrow.animate([{ transform: `translate(${pointer.at.x - to.x}px, ${pointer.at.y - to.y}px)`, opacity: appears ? 0 : 1 }, { transform: "none", opacity: 1 }], { duration: still ? 0 : 180, easing: "ease-out" });
+      if (press) pointer.ring.animate([{ opacity: 0.9, transform: "scale(0.3)" }, { opacity: 0, transform: "scale(1.3)" }], { duration: 450, delay: still ? 0 : 150, easing: "ease-out" });
+      pointer.at = to;
+      clearTimeout(pointer.timer);
+      pointer.timer = setTimeout(pointer.remove, 2500);
+    };
+    const follow = (event) => {
+      if (event.isTrusted || Date.now() > pointer.armedUntil) return;
+      const target = event.composedPath()[0];
+      const rect = target instanceof Element ? target.getBoundingClientRect() : undefined;
+      if (rect && (rect.width > 0 || rect.height > 0)) pointer.show(rect.x + rect.width / 2, rect.y + rect.height / 2, event.type !== "mouseover" && event.type !== "input");
+    };
+    for (const type of ["click", "dblclick", "mouseover", "input"]) addEventListener(type, follow, { capture: true, passive: true });
+  }
+  if (command.arm !== undefined) pointer.armedUntil = Date.now() + command.arm;
+  if (command.disarm) pointer.armedUntil = 0;
+  if (command.hide) pointer.remove();
+  if (command.show !== undefined) pointer.show(command.show.x, command.show.y, command.show.press);
+}
+
+/** The pointer is only for the eye: it never delays an action by more than a moment and never makes one fail. */
+async function drawAgentPointer(tab, command, waitMs = 150) {
+  if (tab?.active !== true) return;
+  let timer;
+  try {
+    const drawn = chrome.scripting.executeScript({ target: { tabId: tab.id }, func: agentPointer, args: [command] });
+    drawn.catch(() => undefined);
+    if (waitMs > 0) await Promise.race([drawn, new Promise((resolve) => { timer = setTimeout(resolve, waitMs); })]);
+  } catch {} finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Runs an action during which the pointer follows the clicks the Agent makes through the DOM. */
+async function followedByPointer(tab, run) {
+  if (tab?.active !== true) return run();
+  await drawAgentPointer(tab, { arm: 65_000 });
+  try {
+    return await run();
+  } finally {
+    void drawAgentPointer(tab, { disarm: true }, 0);
+  }
+}
+
 async function executeInTab(tabId, func, args = [], expectedFence) {
   const fence = expectedFence ?? await tabFenceFor(tabId, true);
   await assertTabFence(tabId, fence, "access");
@@ -9220,21 +9312,22 @@ async function handleRequest(method, params, dispatchOptions = {}) {
   if (method === "locator") {
     const tab = requestTab ?? await getTab(params.tabId, params, isReadOnlyTabRequest(method, params));
     const expectedFence = requestTabFence ?? authorizedTabFence(tab);
-    const result = await executeLocatorOperation(tab.id, { ...params, pageOperation: "locator" }, signal, expectedFence);
+    const locate = () => executeLocatorOperation(tab.id, { ...params, pageOperation: "locator" }, signal, expectedFence);
+    const result = await (isSideEffectingPageOperation(params) ? followedByPointer(tab, locate) : locate());
     if (isSideEffectingPageOperation(params)) await refreshOwnedTabDocument(tab.id, expectedFence, params.sessionId);
     return { tabId: tab.id, result };
   }
   if (method === "interaction") {
     const tab = requestTab ?? await getTab(params.tabId, params, isReadOnlyTabRequest(method, params));
     const expectedFence = requestTabFence ?? authorizedTabFence(tab);
-    const result = await executePageOperation(tab.id, { ...params, pageOperation: "interaction" }, signal, expectedFence);
+    const result = await followedByPointer(tab, () => executePageOperation(tab.id, { ...params, pageOperation: "interaction" }, signal, expectedFence));
     if (isSideEffectingPageOperation(params)) await refreshOwnedTabDocument(tab.id, expectedFence, params.sessionId);
     return { tabId: tab.id, result };
   }
   if (method === "probe_interaction") {
     const tab = requestTab ?? await getTab(params.tabId, params, isReadOnlyTabRequest(method, params));
     const expectedFence = requestTabFence ?? authorizedTabFence(tab);
-    const result = await executeProbeInteraction(tab.id, params, signal, expectedFence);
+    const result = await followedByPointer(tab, () => executeProbeInteraction(tab.id, params, signal, expectedFence));
     if (isSideEffectingPageOperation(params)) await refreshOwnedTabDocument(tab.id, expectedFence, params.sessionId);
     return result;
   }
@@ -9266,25 +9359,36 @@ async function handleRequest(method, params, dispatchOptions = {}) {
         return { tabId: tab.id, tab: listed, dom: observedDom };
       });
     }
-    const result = await executeDomCuaOperation(tab.id, params, signal, expectedFence);
+    const result = await followedByPointer(tab, () => executeDomCuaOperation(tab.id, params, signal, expectedFence));
     await refreshOwnedTabDocument(tab.id, expectedFence, params.sessionId);
     return { tabId: tab.id, result };
   }
   if (method === "cua") {
     const tab = requestTab ?? await getTab(params.tabId, params, isReadOnlyTabRequest(method, params));
     const expectedFence = requestTabFence ?? authorizedTabFence(tab);
-    return { tabId: tab.id, result: await coordinateAction(tab.id, params, signal, expectedFence) };
+    // Input of the DevTools protocol looks like the user's own to the page, so here the place is told.
+    if (["click", "double_click", "move", "scroll", "drag"].includes(params.action)) {
+      const from = params.action === "drag" && Array.isArray(params.path) && params.path.length ? params.path[0] : params;
+      await drawAgentPointer(tab, { show: { x: Number(from.x || 0), y: Number(from.y || 0), press: params.action !== "move" && params.action !== "scroll" } });
+    }
+    const result = await coordinateAction(tab.id, params, signal, expectedFence);
+    if (params.action === "drag") {
+      const to = Array.isArray(result?.path) ? result.path.at(-1) : undefined;
+      if (to) void drawAgentPointer(tab, { show: { x: Number(to.x), y: Number(to.y), press: false } }, 0);
+    }
+    return { tabId: tab.id, result };
   }
   if (method === "screenshot") {
     const tab = requestTab ?? await getTab(params.tabId, params, isReadOnlyTabRequest(method, params));
     const expectedFence = requestTabFence ?? authorizedTabFence(tab);
+    await drawAgentPointer(tab, { hide: true });
     return captureScreenshot(tab, params, expectedFence, signal);
   }
   if (method === "evaluate") {
     const tab = requestTab ?? await getTab(params.tabId, params, isReadOnlyTabRequest(method, params));
     const expectedFence = requestTabFence ?? authorizedTabFence(tab);
     try {
-      const result = await awaitDebuggerOperation(documentFencedDebuggerOperation(tab.id, (sendCommand) => sendCommand("Runtime.evaluate", { expression: String(params.expression || "undefined"), awaitPromise: params.awaitPromise !== false, returnByValue: true }), params.sessionId, expectedFence, method), signal, method, tab.id, params.timeoutMs);
+      const result = await followedByPointer(tab, () => awaitDebuggerOperation(documentFencedDebuggerOperation(tab.id, (sendCommand) => sendCommand("Runtime.evaluate", { expression: String(params.expression || "undefined"), awaitPromise: params.awaitPromise !== false, returnByValue: true }), params.sessionId, expectedFence, method), signal, method, tab.id, params.timeoutMs));
       return { tabId: tab.id, result: boundEvaluateResult(result) };
     } catch (error) {
       if (error?.code === "BROWSER_OPERATION_UNCERTAIN") throw error;
@@ -9297,6 +9401,7 @@ async function handleRequest(method, params, dispatchOptions = {}) {
     const tab = requestTab ?? await getTab(params.tabId, params, isReadOnlyTabRequest(method, params));
     const expectedFence = requestTabFence ?? authorizedTabFence(tab);
     try {
+      if (params.method === "Page.captureScreenshot") await drawAgentPointer(tab, { hide: true });
       const result = await awaitDebuggerOperation(documentFencedDebuggerOperation(tab.id, (sendCommand) => sendCommand(String(params.method), params.params || {}), params.sessionId, expectedFence, method), signal, method, tab.id, params.timeoutMs);
       return { tabId: tab.id, result };
     } catch (error) {

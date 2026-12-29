@@ -84,6 +84,7 @@
     "test:all": "npm run test:ci && npm run test:skill",
     "bridge": "node bridge/server.mjs",
     "smoke:e2e": "node tests/e2e-browser.mjs",
+    "smoke:e2e:pointer": "node tests/e2e-agent-pointer.mjs",
     "smoke:e2e:matrix": "node tests/e2e-browser-matrix.mjs",
     "smoke:e2e:multi-profile": "node tests/e2e-multi-profile.mjs",
     "measure:reads": "node tests/measure-reads.mjs",

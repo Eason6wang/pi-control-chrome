@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Show a pointer where the Agent clicks, hovers, types or scrolls, in the tab the user is looking at. It takes no clicks, is left out of reads and screenshots, goes away after 2.5 s, and hidden tabs are not touched. `tests/e2e-agent-pointer.mjs` (`npm run smoke:e2e:pointer`).
+
 ## 0.8.0 - 2026-09-19
 
 - Rename the local MCP adapter directory from `codex/` to `mcp/`, publish `pi-control-chrome-mcp`, and keep the old `pi-control-chrome-codex` executable plus the `./codex/mcp-server.mjs` package export as compatibility aliases. The checked-in Codex manifest now names `mcp/mcp-server.mjs`, so an installed 0.8.0 package contains exactly one implementation rather than a copied adapter.
